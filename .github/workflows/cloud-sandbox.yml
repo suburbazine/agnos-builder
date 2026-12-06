@@ -57,12 +57,12 @@ jobs:
     - name: Integrate pinned wireguard-linux-compat & wireguard-tools
       run: |
         git clone --depth 1 --branch v1.0.20220627 https://github.com/WireGuard/wireguard-linux-compat.git /tmp/wireguard-linux-compat
-        test "$(git -C /tmp/wireguard-linux-compat rev-parse HEAD)" = "e51000795ece02ffd9147defb7ba382dcfb8c0e3"
+        test "$(git -C /tmp/wireguard-linux-compat rev-parse HEAD)" = "18fbcd68a35a892527345dc5679d0b2d860ee004"
         (cd agnos-kernel-sdm845 && /tmp/wireguard-linux-compat/kernel-tree-scripts/create-patch.sh | patch -p1)
         test -f agnos-kernel-sdm845/net/wireguard/Kconfig
 
         git clone --depth 1 --branch v1.0.20260223 https://github.com/WireGuard/wireguard-tools.git /tmp/wireguard-tools
-        test "$(git -C /tmp/wireguard-tools rev-parse HEAD)" = "14017be296394e087b66662649c6374629a91580"
+        test "$(git -C /tmp/wireguard-tools rev-parse HEAD)" = "49ce333da02056ae7b22ee2aeb6afe8aaed79b19"
         make -C /tmp/wireguard-tools/src \
           CC="$PWD/tools/aarch64-linux-gnu-gcc/bin/aarch64-linux-gnu-gcc" \
           LDFLAGS="-static" \
