@@ -1,0 +1,137 @@
+name: cloud-sandbox-agnos-20.6
+
+on:
+  push:
+    branches: [ agnos-20.6-opt ]
+  workflow_dispatch:
+
+jobs:
+  sandbox-hardware-and-rootfs:
+    name: Virtual ARM64 AGNOS 20.6 Rootfs & hardware.py Sandbox
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        lfs: false
+
+    - name: Install ext4/sparse tools
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends android-sdk-libsparse-utils xz-utils curl systemd
+
+    - name: Run native ARM64 AGNOS 20.6 rootfs & hardware.py sandbox
+      run: |
+        chmod +x sandbox/verify_rootfs.sh
+        ./sandbox/verify_rootfs.sh
+
+  build-and-verify-kernel:
+    name: Build & Verify Custom AGNOS 20.6 Kernel (gcc 8.2.1)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        lfs: true
+        submodules: true
+
+    - name: Restore kernel ccache
+      uses: actions/cache@v4
+      with:
+        path: .ccache
+        key: ccache-agnos206-opt-${{ github.sha }}
+        restore-keys: |
+          ccache-agnos206-opt-
+
+    - name: Ensure toolchain LFS tarball & extract tools
+      run: |
+        ls -lh tools/aarch64-linux-gnu-gcc.tar.gz
+        # Fallback if fork didn't carry upstream LFS object
+        if [ "$(stat -c%s tools/aarch64-linux-gnu-gcc.tar.gz)" -lt 1000000 ]; then
+          echo "Fetching aarch64-linux-gnu-gcc.tar.gz from upstream commaai/agnos-builder..."
+          curl -fSL "https://media.githubusercontent.com/media/commaai/agnos-builder/5b865b6/tools/aarch64-linux-gnu-gcc.tar.gz" -o tools/aarch64-linux-gnu-gcc.tar.gz
+        fi
+        tar -xzf tools/aarch64-linux-gnu-gcc.tar.gz -C tools/
+        chmod +x sandbox/apply_kernel_config.sh tools/mkbootimg
+
+    - name: Build & verify custom AGNOS 20.6 kernel inside Comma Dockerfile.builder
+      run: |
+        export DOCKER_BUILDKIT=1
+        docker build -f Dockerfile.builder -t agnos-meta-builder . \
+          --build-arg UNAME=$(id -nu) \
+          --build-arg UID=$(id -u) \
+          --build-arg GID=$(id -g)
+
+        DIR=$(pwd)
+        CID=$(docker run -d -v "$DIR:$DIR" -w "$DIR" agnos-meta-builder)
+        trap "docker rm -f $CID" EXIT
+
+        docker exec -u $(id -nu) "$CID" bash -euo pipefail -c '
+          DIR="'"$DIR"'"
+          TOOLS="$DIR/tools"
+          export CROSS_COMPILE="$TOOLS/aarch64-linux-gnu-gcc/bin/aarch64-linux-gnu-"
+          export CC="$TOOLS/aarch64-linux-gnu-gcc/bin/aarch64-linux-gnu-gcc"
+          export LD="$TOOLS/aarch64-linux-gnu-gcc/bin/aarch64-linux-gnu-ld.bfd"
+          export ARCH=arm64
+          export CCACHE_DIR="$DIR/.ccache"
+          export PATH="/usr/lib/ccache:$PATH"
+          export HOSTCC="ccache gcc"
+          export HOSTCXX="ccache g++"
+          export KBUILD_BUILD_HOST="docker"
+          export KCFLAGS="-w"
+
+          cd "$DIR/agnos-kernel-sdm845"
+
+          echo "=== Step 1: Generate stock tici_defconfig reference ==="
+          make tici_defconfig O=out_stock
+          cp out_stock/.config "$DIR/stock.config"
+
+          echo "=== Step 2: Apply AGNOS 20.6 optimization config & olddefconfig ==="
+          make tici_defconfig O=out
+          "$DIR/sandbox/apply_kernel_config.sh" "$DIR/agnos-kernel-sdm845" "$DIR/agnos-kernel-sdm845/out"
+          make olddefconfig O=out
+          cp out/.config "$DIR/final.config"
+          diff -u "$DIR/stock.config" "$DIR/final.config" > "$DIR/config.diff" || true
+          echo "--- Kconfig diff ($(wc -l < "$DIR/config.diff") lines) ---"
+          cat "$DIR/config.diff"
+
+          echo "=== Step 3: Compile Image-dtb ($(nproc) cores) ==="
+          make -j$(nproc) O=out
+
+          echo "=== Step 4: Pack Android boot.img & sign with vble-qti.key ==="
+          mkdir -p "$DIR/output"
+          cp out/arch/arm64/boot/Image-dtb "$DIR/output/Image-dtb"
+          "$TOOLS/mkbootimg" \
+            --kernel "$DIR/output/Image-dtb" \
+            --ramdisk /dev/null \
+            --cmdline "console=ttyMSM0,115200n8 isolcpus=6,7 quiet loglevel=3 earlycon=msm_geni_serial,0xA84000 androidboot.hardware=qcom androidboot.console=ttyMSM0 ehci-hcd.park=3 lpm_levels.sleep_disabled=1 service_locator.enable=1 androidboot.selinux=permissive firmware_class.path=/firmware/image net.ifnames=0 dyndbg=\"\"" \
+            --pagesize 4096 \
+            --base 0x80000000 \
+            --kernel_offset 0x8000 \
+            --ramdisk_offset 0x8000 \
+            --tags_offset 0x100 \
+            --output "$DIR/output/boot.img.nonsecure"
+
+          openssl dgst -sha256 -binary "$DIR/output/boot.img.nonsecure" > "$DIR/output/boot.img.sha256bin"
+          openssl pkeyutl -sign -in "$DIR/output/boot.img.sha256bin" -inkey "$DIR/vble-qti.key" -out "$DIR/output/boot.img.sig" -pkeyopt digest:sha256 -pkeyopt rsa_padding_mode:pkcs1
+          dd if=/dev/zero of="$DIR/output/boot.img.sig.padded" bs=2048 count=1
+          dd if="$DIR/output/boot.img.sig" of="$DIR/output/boot.img.sig.padded" conv=notrunc
+          cat "$DIR/output/boot.img.nonsecure" "$DIR/output/boot.img.sig.padded" > "$DIR/output/boot.img"
+          sha256sum "$DIR/output/boot.img" > "$DIR/output/boot.img.sha256"
+          rm -f "$DIR/output/Image-dtb" "$DIR/output/boot.img.nonsecure" "$DIR/output/boot.img.sha256bin" "$DIR/output/boot.img.sig" "$DIR/output/boot.img.sig.padded"
+        '
+
+    - name: Run automated boot.img, DTB, Kconfig & RSA signature verification gate
+      run: |
+        python3 sandbox/verify_boot_img.py output/boot.img final.config vble-qti.key
+
+    - name: Upload verified AGNOS 20.6 optimized boot.img & config diff
+      uses: actions/upload-artifact@v4
+      with:
+        name: agnos-20.6-opt-kernel
+        path: |
+          output/boot.img
+          output/boot.img.sha256
+          final.config
+          config.diff
+        compression-level: 0
