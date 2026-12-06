@@ -8,7 +8,7 @@ KOUT="$2"
 SC="$KSRC/scripts/config"
 CFG="$KOUT/.config"
 
-"$SC" --file "$CFG" --set-str LOCALVERSION "-opt1"
+"$SC" --file "$CFG" --set-str LOCALVERSION "-opt2"
 
 # 1. Remove ARM64 syscall/IRQ vulnerability mitigations (single-purpose embedded device)
 "$SC" --file "$CFG" --disable UNMAP_KERNEL_AT_EL0
@@ -39,3 +39,7 @@ CFG="$KOUT/.config"
 # 4. Raise tick granularity 100 Hz -> 250 Hz (eliminates 100 Hz control-loop tick aliasing, NO_HZ_IDLE stays active)
 "$SC" --file "$CFG" --disable HZ_100
 "$SC" --file "$CFG" --enable HZ_250
+
+# 5. Built-in WireGuard (official wireguard-linux-compat backport for Linux 4.9)
+"$SC" --file "$CFG" --enable NET_UDP_TUNNEL
+"$SC" --file "$CFG" --enable WIREGUARD

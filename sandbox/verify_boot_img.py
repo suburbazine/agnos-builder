@@ -35,6 +35,8 @@ REQUIRED_Y = [
   "CONFIG_SCSI_UFS_QCOM",
   "CONFIG_SPI_QCOM_GENI",
   "CONFIG_I2C_QCOM_GENI",
+  "CONFIG_NET_UDP_TUNNEL",
+  "CONFIG_WIREGUARD",
 ]
 
 MUST_BE_DISABLED = [
@@ -74,7 +76,7 @@ def main():
 
   cfg = parse_config(final_cfg_path)
   assert cfg.get("CONFIG_HZ") == "250", f"Expected CONFIG_HZ=250, got {cfg.get('CONFIG_HZ')}"
-  assert cfg.get("CONFIG_LOCALVERSION") == '"-opt1"', f"Unexpected LOCALVERSION: {cfg.get('CONFIG_LOCALVERSION')}"
+  assert cfg.get("CONFIG_LOCALVERSION") == '"-opt2"', f"Unexpected LOCALVERSION: {cfg.get('CONFIG_LOCALVERSION')}"
 
   missing = [k for k in REQUIRED_Y if cfg.get(k) != "y"]
   assert not missing, f"CRITICAL drivers/features missing from .config: {missing}"
@@ -108,8 +110,9 @@ def main():
   assert fdt_count >= 1, "No appended FDT DTB magic (0xd00dfeed) found in Image-dtb!"
   assert b"comma mici" in kernel_blob, "Comma Four ('comma mici') DTB not found in Image-dtb!"
   assert b"qcom,sda845-mtp" in kernel_blob, "qcom,sda845-mtp compatible string not found in Image-dtb!"
-  assert b"4.9.103-opt1" in kernel_blob, "Kernel version banner '4.9.103-opt1' not found in Image-dtb!"
-  print(f"[PASS] Appended DTBs verified ({fdt_count} FDT headers, 'comma mici' + '4.9.103-opt1' present).")
+  assert b"4.9.103-opt2" in kernel_blob, "Kernel version banner '4.9.103-opt2' not found in Image-dtb!"
+  assert b"WireGuard" in kernel_blob, "WireGuard driver banner not found in Image-dtb!"
+  print(f"[PASS] Appended DTBs & WireGuard verified ({fdt_count} FDT headers, 'comma mici' + '4.9.103-opt2' + 'WireGuard' present).")
 
   # Verify 2048-byte vble-qti.key RSA signature trailer
   nonsecure = data[:-2048]

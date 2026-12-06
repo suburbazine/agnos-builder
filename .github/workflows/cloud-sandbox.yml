@@ -54,6 +54,26 @@ jobs:
         tar -xzf tools/aarch64-linux-gnu-gcc.tar.gz -C tools/
         chmod +x sandbox/apply_kernel_config.sh tools/mkbootimg
 
+    - name: Integrate pinned wireguard-linux-compat & wireguard-tools
+      run: |
+        git clone --depth 1 --branch v1.0.20220627 https://github.com/WireGuard/wireguard-linux-compat.git /tmp/wireguard-linux-compat
+        test "$(git -C /tmp/wireguard-linux-compat rev-parse HEAD)" = "e51000795ece02ffd9147defb7ba382dcfb8c0e3"
+        (cd agnos-kernel-sdm845 && /tmp/wireguard-linux-compat/kernel-tree-scripts/create-patch.sh | patch -p1)
+        test -f agnos-kernel-sdm845/net/wireguard/Kconfig
+
+        git clone --depth 1 --branch v1.0.20260223 https://github.com/WireGuard/wireguard-tools.git /tmp/wireguard-tools
+        test "$(git -C /tmp/wireguard-tools rev-parse HEAD)" = "14017be296394e087b66662649c6374629a91580"
+        make -C /tmp/wireguard-tools/src \
+          CC="$PWD/tools/aarch64-linux-gnu-gcc/bin/aarch64-linux-gnu-gcc" \
+          LDFLAGS="-static" \
+          WITH_BASHCOMPLETION=no WITH_WGQUICK=no WITH_SYSTEMDUNITS=no \
+          wg
+        mkdir -p output
+        cp /tmp/wireguard-tools/src/wg output/wg
+        "$PWD/tools/aarch64-linux-gnu-gcc/bin/aarch64-linux-gnu-strip" output/wg
+        file output/wg
+        ls -lh output/wg
+
     - name: Build & verify custom AGNOS 20.6 kernel inside Comma Dockerfile.builder
       run: |
         export DOCKER_BUILDKIT=1
@@ -132,6 +152,7 @@ jobs:
         path: |
           output/boot.img
           output/boot.img.sha256
+          output/wg
           final.config
           config.diff
         compression-level: 0
