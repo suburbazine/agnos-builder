@@ -181,7 +181,7 @@ CONFIG_QCOM_SPMI_ADC_TM5=y
 CONFIG_QCOM_SPMI_TEMP_ALARM=y
 CONFIG_QCOM_TSENS=y
 
-# Networking: QRTR, policy routing, nftables + iptables-nft compat, PPP (LTE)
+# Networking: QRTR, WireGuard, policy routing, nftables + iptables-nft compat, PPP (LTE)
 CONFIG_IP_ADVANCED_ROUTER=y
 CONFIG_IP_MULTIPLE_TABLES=y
 CONFIG_IPV6=y
@@ -190,6 +190,7 @@ CONFIG_IPV6_SUBTREES=y
 CONFIG_QRTR=y
 CONFIG_QRTR_SMD=y
 CONFIG_QRTR_TUN=y
+CONFIG_WIREGUARD=y
 CONFIG_TUN=y
 CONFIG_PPP=y
 CONFIG_PPP_ASYNC=y
