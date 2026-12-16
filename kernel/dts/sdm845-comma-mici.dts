@@ -823,7 +823,8 @@
 
 	connector {
 		compatible = "usb-c-connector";
-		power-role = "dual";
+		/* Sink-only VBUS: never boost 5V out (avoids OTG overload loops on powered hubs/phones) */
+		power-role = "sink";
 		data-role = "dual";
 		try-power-role = "source";
 

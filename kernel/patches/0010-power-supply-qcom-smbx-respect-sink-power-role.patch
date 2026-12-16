@@ -1,0 +1,144 @@
+From: comma <support@comma.ai>
+Subject: [PATCH] power: supply: qcom_smbx: disable 5V OTG VBUS boost when connector power-role is sink
+
+When the USB-C connector declares power-role = "sink" with dual data role,
+keep PMI8998's 5V OTG boost disabled (CMD_OTG=0, hardware auto-OTG bits
+cleared) while still switching DWC3 into USB_ROLE_HOST on DFP attach even
+when external VBUS is present (e.g. a PD-powered USB hub + phone). Also
+skip APSD reruns while operating in USB host role so D+/D- is never
+disrupted, and expose an optional qcom_smbx.allow_otg_vbus=1 override.
+
+---
+--- a/drivers/power/supply/qcom_smbx.c
++++ b/drivers/power/supply/qcom_smbx.c
+@@ -27,6 +27,11 @@
+ #include <linux/usb/typec_mux.h>
+ #include <linux/workqueue.h>
+ 
++static bool allow_otg_vbus;
++module_param(allow_otg_vbus, bool, 0644);
++MODULE_PARM_DESC(allow_otg_vbus,
++		 "Allow 5V OTG VBUS boost even when connector power-role is sink");
++
+ /* clang-format off */
+ #define BATTERY_CHARGER_STATUS_1			0x06
+ #define BVR_INITIAL_RAMP_BIT				BIT(7)
+@@ -426,6 +431,7 @@
+ 	struct typec_switch *typec_sw;
+ 	enum usb_role current_role;
+ 	bool try_source;
++	bool no_otg_vbus;
+ 	bool otg_enabled;
+ };
+ 
+@@ -583,7 +589,8 @@
+ 
+ 	chip = container_of(work, struct smb_chip, status_change_work.work);
+ 
+-	if (READ_ONCE(chip->otg_enabled))
++	if (READ_ONCE(chip->otg_enabled) ||
++	    READ_ONCE(chip->current_role) == USB_ROLE_HOST)
+ 		return;
+ 
+ 	smb_get_prop_usb_online(chip, &usb_online);
+@@ -770,7 +777,8 @@
+ {
+ 	struct smb_chip *chip = data;
+ 
+-	if (READ_ONCE(chip->otg_enabled))
++	if (READ_ONCE(chip->otg_enabled) ||
++	    READ_ONCE(chip->current_role) == USB_ROLE_HOST)
+ 		return IRQ_HANDLED;
+ 
+ 	power_supply_changed(chip->chg_psy);
+@@ -810,6 +818,8 @@
+ 	int rc;
+ 
+ 	if (enable) {
++		if (chip->no_otg_vbus && !READ_ONCE(allow_otg_vbus))
++			return 0;
+ 		if (chip->otg_enabled)
+ 			return 0;
+ 
+@@ -893,12 +903,22 @@
+ 
+ 		if (is_dfp) {
+ 			u8 dfp_mode = status[1] & DFP_TYPEC_MASK;
++			bool can_source_vbus = !chip->no_otg_vbus ||
++					       READ_ONCE(allow_otg_vbus);
+ 
+ 			if (dfp_mode == DFP_RD_OPEN_BIT ||
+ 			    dfp_mode == DFP_RD_RA_VCONN_BIT) {
+-				/* Never suspend USBIN or back-drive external VBUS */
+-				if (!chip->otg_enabled &&
+-				    (rt_sts & USBIN_PLUGIN_RT_STS_BIT)) {
++				if (!can_source_vbus) {
++					/*
++					 * Sink-only power role: enter USB host
++					 * without enabling 5V OTG VBUS boost or
++					 * suspending USBIN (for powered hubs).
++					 */
++					next_role = USB_ROLE_HOST;
++					want_otg = false;
++				} else if (!chip->otg_enabled &&
++					   (rt_sts & USBIN_PLUGIN_RT_STS_BIT)) {
++					/* Never suspend USBIN or back-drive external VBUS */
+ 					next_role = USB_ROLE_DEVICE;
+ 				} else {
+ 					next_role = USB_ROLE_HOST;
+@@ -932,12 +952,13 @@
+ 			if (want_otg)
+ 				smb_set_otg(chip, false);
+ 		} else {
+-			chip->current_role = next_role;
+-			dev_info(chip->dev, "Type-C role -> %s (cc=%s)\n",
++			WRITE_ONCE(chip->current_role, next_role);
++			dev_info(chip->dev, "Type-C role -> %s (cc=%s, vbus=%s)\n",
+ 				 next_role == USB_ROLE_HOST ? "host" :
+ 				 next_role == USB_ROLE_DEVICE ? "device" : "none",
+ 				 orientation == TYPEC_ORIENTATION_REVERSE ? "cc2" :
+-				 orientation == TYPEC_ORIENTATION_NORMAL ? "cc1" : "none");
++				 orientation == TYPEC_ORIENTATION_NORMAL ? "cc1" : "none",
++				 chip->otg_enabled ? "5v" : "off");
+ 		}
+ 	}
+ 
+@@ -1127,6 +1148,19 @@
+ 		return dev_err_probe(chip->dev, rc,
+ 				     "Couldn't configure OTG current limit\n");
+ 
++	rc = regmap_update_bits(chip->regmap, chip->base + OTG_CFG,
++				OTG_EN_SRC_CFG_BIT |
++				ENABLE_OTG_IN_DEBUG_MODE_BIT |
++				QUICKSTART_OTG_FASTROLESWAP_BIT, 0);
++	if (rc < 0)
++		return dev_err_probe(chip->dev, rc,
++				     "Couldn't configure OTG_CFG\n");
++
++	regmap_update_bits(chip->regmap, chip->base + OTG_ENG_OTG_CFG,
++			   ENG_BUCKBOOST_HALT1_8_MODE_BIT, 0);
++	regmap_update_bits(chip->regmap, chip->base + USBIN_CMD_IL,
++			   USBIN_SUSPEND_BIT, 0);
++
+ 	return regmap_write(chip->regmap, chip->base + CMD_OTG, 0);
+ }
+ 
+@@ -1226,12 +1260,18 @@
+ 	connector = device_get_named_child_node(chip->dev, "connector");
+ 	if (connector) {
+ 		const char *try_role = NULL;
++		const char *power_role = NULL;
+ 
+ 		if (!fwnode_property_read_string(connector, "try-power-role",
+ 						 &try_role) &&
+ 		    !strcmp(try_role, "source"))
+ 			chip->try_source = true;
+ 
++		if (!fwnode_property_read_string(connector, "power-role",
++						 &power_role) &&
++		    !strcmp(power_role, "sink"))
++			chip->no_otg_vbus = true;
++
+ 		chip->role_sw = fwnode_usb_role_switch_get(connector);
+ 		if (IS_ERR(chip->role_sw)) {
+ 			rc = PTR_ERR(chip->role_sw);
