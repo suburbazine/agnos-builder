@@ -1,13 +1,13 @@
 From: comma <support@comma.ai>
-Subject: [PATCH] power: supply: qcom_smbx: set 1000 mA OTG limit with soft-start and Default Rp
+Subject: [PATCH] power: supply: qcom_smbx: add PMI8998 OTG soft-start, Default Rp, and configurable limit
 
-Configure PMI8998 5V OTG VBUS boost to default to a 1000 mA current limit
-(configurable via qcom_smbx.otg_current_limit_ma in 250 mA steps, 250-2000 mA),
-explicitly clear TYPE_C_DFP_CURRSRC_MODE_BIT so CC advertises USB Default
-Power (500 mA USB2 / 900 mA USB3, staying safely under the 1000 mA boost limit),
-and apply the PMI8998 boost soft-start ramp (checking BOOST_SOFTSTART_DONE_BIT
-in OTG_STATUS) so high-capacitance phones/hubs attach cleanly without tripping
-OTG overcurrent.
+Configure PMI8998 5V OTG VBUS boost to default to a 1500 mA current limit
+(configurable via qcom_smbx.otg_current_limit_ma in 250 mA steps, 250-2000 mA,
+giving transient headroom above USB 3.0's 900 mA bMaxPower without VBUS foldback
+droop), explicitly clear TYPE_C_DFP_CURRSRC_MODE_BIT so CC advertises USB Default
+Power (500 mA USB2 / 900 mA USB3), and apply the PMI8998 boost soft-start ramp
+(checking BOOST_SOFTSTART_DONE_BIT in OTG_STATUS) so high-capacitance phones/hubs
+attach cleanly without tripping OTG overcurrent.
 
 ---
 --- a/drivers/power/supply/qcom_smbx.c
@@ -24,10 +24,10 @@ OTG overcurrent.
  MODULE_PARM_DESC(allow_otg_vbus,
  		 "Allow 5V OTG VBUS boost even when connector power-role is sink");
  
-+static unsigned int otg_current_limit_ma = 1000;
++static unsigned int otg_current_limit_ma = 1500;
 +module_param(otg_current_limit_ma, uint, 0644);
 +MODULE_PARM_DESC(otg_current_limit_ma,
-+		 "5V OTG VBUS current limit in mA (250-2000, step 250; default 1000)");
++		 "5V OTG VBUS current limit in mA (250-2000, step 250; default 1500)");
 +
  /* clang-format off */
  #define BATTERY_CHARGER_STATUS_1			0x06

@@ -86,8 +86,21 @@ build_kernel() {
   if [ -n "$patches_hash" ] && [ -f .agnos-patches.sha256 ] && [ "$(cat .agnos-patches.sha256)" = "$patches_hash" ]; then
     echo "Kernel patches unchanged — already applied"
   else
-    # First unapply any already-applied stacked patches in reverse order so
-    # earlier patches sharing a file with later patches apply/verify cleanly.
+    # Restore pristine upstream copies of files touched by patches when the
+    # cached tarball is available (handles modified stacked patches cleanly).
+    if [ -f "$tarball" ] && [ "${#patches[@]}" -gt 0 ]; then
+      mapfile -t touched_files < <(awk '/^\+\+\+ b\// {sub(/^\+\+\+ b\//, ""); print}' "${patches[@]}" | sort -u)
+      if [ "${#touched_files[@]}" -gt 0 ]; then
+        local tar_members=()
+        for tf in "${touched_files[@]}"; do
+          tar_members+=("linux-$KERNEL_VER/$tf")
+        done
+        echo "Restoring ${#tar_members[@]} patched source file(s) from cached tarball"
+        tar -xJf "$tarball" --strip-components=1 "${tar_members[@]}" 2>/dev/null || true
+      fi
+    fi
+    # Also unapply any remaining already-applied patches in reverse order
+    # (for cached trees where the tarball was pruned).
     for (( i=${#patches[@]}-1; i>=0; i-- )); do
       local rev_patch="${patches[$i]}"
       if patch -p1 --dry-run --reverse --silent < "$rev_patch" >/dev/null 2>&1; then
