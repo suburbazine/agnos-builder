@@ -809,7 +809,45 @@
 
 &pmi8998_charger {
 	monitored-battery = <&battery>;
+	interrupts = <0x2 0x13 0x4 IRQ_TYPE_EDGE_BOTH>,
+		     <0x2 0x12 0x2 IRQ_TYPE_EDGE_BOTH>,
+		     <0x2 0x16 0x1 IRQ_TYPE_EDGE_RISING>,
+		     <0x2 0x13 0x6 IRQ_TYPE_EDGE_RISING>,
+		     <0x2 0x13 0x7 IRQ_TYPE_EDGE_BOTH>;
+	interrupt-names = "usb-plugin",
+			  "bat-ov",
+			  "wdog-bark",
+			  "usbin-icl-change",
+			  "type-c-change";
 	status = "okay";
+
+	connector {
+		compatible = "usb-c-connector";
+		power-role = "dual";
+		data-role = "dual";
+		try-power-role = "source";
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+
+				pmi8998_typec_hs_in: endpoint {
+					remote-endpoint = <&usb_1_dwc3_hs>;
+				};
+			};
+
+			port@1 {
+				reg = <1>;
+
+				pmi8998_typec_ss_in: endpoint {
+					remote-endpoint = <&usb_1_qmpphy_out>;
+				};
+			};
+		};
+	};
 };
 
 &pmi8998_lsid0 {
@@ -1163,13 +1201,19 @@
 	vdda-pll-supply = <&vreg_l26a_1p2>;
 };
 
-/* External USB-C port (a600000.usb, ADB + NCM gadget) */
+/* External USB-C port (a600000.usb, PMI8998 dual-role host + ADB/NCM gadget) */
 &usb_1 {
 	status = "okay";
 };
 
 &usb_1_dwc3 {
-	dr_mode = "peripheral";
+	dr_mode = "otg";
+	usb-role-switch;
+	role-switch-default-mode = "peripheral";
+};
+
+&usb_1_dwc3_hs {
+	remote-endpoint = <&pmi8998_typec_hs_in>;
 };
 
 &usb_1_hsphy {
@@ -1190,6 +1234,10 @@
 
 	vdda-phy-supply = <&vreg_l26a_1p2>;
 	vdda-pll-supply = <&vreg_l1a_0p875>;
+};
+
+&usb_1_qmpphy_out {
+	remote-endpoint = <&pmi8998_typec_ss_in>;
 };
 
 /* Internal USB2 host bus for Quectel EG916Q-GL LTE modem (a800000.usb) */

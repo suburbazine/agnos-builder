@@ -1,0 +1,444 @@
+From: comma <support@comma.ai>
+Subject: [PATCH] power: supply: qcom_smbx: add PMI8998 Type-C dual-role and OTG support
+
+Support an optional USB-C connector child node on qcom,pmi8998-charger
+to drive a usb-role-switch (DWC3) and typec orientation switch (QMP PHY)
+directly from PMI8998 Type-C CC state changes, with software-controlled
+5V OTG VBUS boost and Try.SRC DRP negotiation.
+
+---
+--- a/drivers/power/supply/qcom_smbx.c
++++ b/drivers/power/supply/qcom_smbx.c
+@@ -15,12 +15,16 @@
+ #include <linux/kernel.h>
+ #include <linux/minmax.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_wakeirq.h>
+ #include <linux/of.h>
+ #include <linux/power_supply.h>
++#include <linux/property.h>
+ #include <linux/regmap.h>
+ #include <linux/types.h>
++#include <linux/usb/role.h>
++#include <linux/usb/typec_mux.h>
+ #include <linux/workqueue.h>
+ 
+ /* clang-format off */
+@@ -101,6 +105,13 @@
+ #define USBIN_LT_3P6V_RT_STS_BIT			BIT(1)
+ #define USBIN_COLLAPSE_RT_STS_BIT			BIT(0)
+ 
++#define CMD_OTG						0x140
++#define OTG_EN_BIT					BIT(0)
++
++#define OTG_CURRENT_LIMIT_CFG				0x152
++#define OTG_CURRENT_LIMIT_MASK				GENMASK(2, 0)
++#define OTG_CURRENT_LIMIT_1500MA			5
++
+ #define OTG_CFG						0x153
+ #define OTG_RESERVED_MASK				GENMASK(7, 6)
+ #define DIS_OTG_ON_TLIM_BIT				BIT(5)
+@@ -256,6 +267,9 @@
+ #define USB51_MODE_BIT					BIT(1)
+ #define USBIN_MODE_CHG_BIT				BIT(0)
+ 
++#define TYPE_C_INTRPT_ENB				0x367
++#define TYPEC_CCSTATE_CHANGE_INT_EN_BIT			BIT(2)
++
+ #define TYPE_C_INTRPT_ENB_SOFTWARE_CTRL			0x368
+ #define EXIT_SNK_BASED_ON_CC_BIT			BIT(7)
+ #define VCONN_EN_ORIENTATION_BIT			BIT(6)
+@@ -405,6 +419,14 @@
+ 	struct iio_channel *usb_in_v_chan;
+ 
+ 	struct power_supply *chg_psy;
++
++	struct delayed_work typec_work;
++	struct mutex typec_lock;
++	struct usb_role_switch *role_sw;
++	struct typec_switch *typec_sw;
++	enum usb_role current_role;
++	bool try_source;
++	bool otg_enabled;
+ };
+ 
+ static enum power_supply_property smb_properties[] = {
+@@ -561,6 +583,9 @@
+ 
+ 	chip = container_of(work, struct smb_chip, status_change_work.work);
+ 
++	if (READ_ONCE(chip->otg_enabled))
++		return;
++
+ 	smb_get_prop_usb_online(chip, &usb_online);
+ 	if (!usb_online)
+ 		return;
+@@ -745,6 +770,9 @@
+ {
+ 	struct smb_chip *chip = data;
+ 
++	if (READ_ONCE(chip->otg_enabled))
++		return IRQ_HANDLED;
++
+ 	power_supply_changed(chip->chg_psy);
+ 
+ 	schedule_delayed_work(&chip->status_change_work,
+@@ -777,6 +805,154 @@
+ 	return IRQ_HANDLED;
+ }
+ 
++static int smb_set_otg(struct smb_chip *chip, bool enable)
++{
++	int rc;
++
++	if (enable) {
++		if (chip->otg_enabled)
++			return 0;
++
++		/* Suspend USBIN before enabling 5V OTG boost to avoid boost-back */
++		rc = regmap_update_bits(chip->regmap, chip->base + USBIN_CMD_IL,
++					USBIN_SUSPEND_BIT, USBIN_SUSPEND_BIT);
++		if (rc < 0)
++			return rc;
++
++		rc = regmap_update_bits(chip->regmap,
++					chip->base + OTG_ENG_OTG_CFG,
++					ENG_BUCKBOOST_HALT1_8_MODE_BIT,
++					ENG_BUCKBOOST_HALT1_8_MODE_BIT);
++		if (rc < 0)
++			goto err_unsuspend;
++
++		rc = regmap_write(chip->regmap, chip->base + CMD_OTG,
++				  OTG_EN_BIT);
++		if (rc < 0)
++			goto err_halt;
++
++		WRITE_ONCE(chip->otg_enabled, true);
++		return 0;
++
++err_halt:
++		regmap_update_bits(chip->regmap, chip->base + OTG_ENG_OTG_CFG,
++				   ENG_BUCKBOOST_HALT1_8_MODE_BIT, 0);
++err_unsuspend:
++		regmap_update_bits(chip->regmap, chip->base + USBIN_CMD_IL,
++				   USBIN_SUSPEND_BIT, 0);
++		return rc;
++	}
++
++	if (!chip->otg_enabled)
++		return 0;
++
++	rc = regmap_write(chip->regmap, chip->base + CMD_OTG, 0);
++	if (rc < 0)
++		dev_err(chip->dev, "Couldn't disable OTG boost: %d\n", rc);
++
++	regmap_update_bits(chip->regmap, chip->base + OTG_ENG_OTG_CFG,
++			   ENG_BUCKBOOST_HALT1_8_MODE_BIT, 0);
++	regmap_update_bits(chip->regmap, chip->base + USBIN_CMD_IL,
++			   USBIN_SUSPEND_BIT, 0);
++	WRITE_ONCE(chip->otg_enabled, false);
++	return rc;
++}
++
++static void smb_typec_work(struct work_struct *work)
++{
++	struct smb_chip *chip = container_of(work, struct smb_chip,
++					     typec_work.work);
++	enum typec_orientation orientation = TYPEC_ORIENTATION_NONE;
++	enum usb_role next_role = USB_ROLE_NONE;
++	bool want_otg = false;
++	unsigned int rt_sts = 0;
++	u8 status[5];
++	bool attached, is_dfp;
++	int rc;
++
++	mutex_lock(&chip->typec_lock);
++
++	rc = regmap_bulk_read(chip->regmap, chip->base + TYPE_C_STATUS_1,
++			      status, sizeof(status));
++	if (rc < 0) {
++		dev_err(chip->dev, "Couldn't read Type-C status: %d\n", rc);
++		goto out;
++	}
++
++	rc = regmap_read(chip->regmap, chip->base + INT_RT_STS, &rt_sts);
++	if (rc < 0)
++		rt_sts = 0;
++
++	attached = !!(status[3] & CC_ATTACHED_BIT);
++	is_dfp = !!(status[3] & UFP_DFP_MODE_STATUS_BIT);
++
++	if (attached) {
++		orientation = (status[3] & CC_ORIENTATION_BIT) ?
++			      TYPEC_ORIENTATION_REVERSE :
++			      TYPEC_ORIENTATION_NORMAL;
++
++		if (is_dfp) {
++			u8 dfp_mode = status[1] & DFP_TYPEC_MASK;
++
++			if (dfp_mode == DFP_RD_OPEN_BIT ||
++			    dfp_mode == DFP_RD_RA_VCONN_BIT) {
++				/* Never suspend USBIN or back-drive external VBUS */
++				if (!chip->otg_enabled &&
++				    (rt_sts & USBIN_PLUGIN_RT_STS_BIT)) {
++					next_role = USB_ROLE_DEVICE;
++				} else {
++					next_role = USB_ROLE_HOST;
++					want_otg = true;
++				}
++			}
++		} else {
++			next_role = USB_ROLE_DEVICE;
++		}
++	}
++
++	if (!want_otg)
++		smb_set_otg(chip, false);
++
++	if (chip->typec_sw)
++		typec_switch_set(chip->typec_sw, orientation);
++
++	if (want_otg) {
++		rc = smb_set_otg(chip, true);
++		if (rc < 0) {
++			dev_err(chip->dev, "Couldn't enable OTG boost: %d\n", rc);
++			next_role = USB_ROLE_NONE;
++		}
++	}
++
++	if (next_role != chip->current_role) {
++		rc = usb_role_switch_set_role(chip->role_sw, next_role);
++		if (rc < 0) {
++			dev_err(chip->dev, "Couldn't set USB role %d: %d\n",
++				next_role, rc);
++			if (want_otg)
++				smb_set_otg(chip, false);
++		} else {
++			chip->current_role = next_role;
++			dev_info(chip->dev, "Type-C role -> %s (cc=%s)\n",
++				 next_role == USB_ROLE_HOST ? "host" :
++				 next_role == USB_ROLE_DEVICE ? "device" : "none",
++				 orientation == TYPEC_ORIENTATION_REVERSE ? "cc2" :
++				 orientation == TYPEC_ORIENTATION_NORMAL ? "cc1" : "none");
++		}
++	}
++
++out:
++	mutex_unlock(&chip->typec_lock);
++}
++
++static irqreturn_t smb_handle_typec_change(int irq, void *data)
++{
++	struct smb_chip *chip = data;
++
++	mod_delayed_work(system_wq, &chip->typec_work, msecs_to_jiffies(20));
++	return IRQ_HANDLED;
++}
++
+ static const struct power_supply_desc smb_psy_desc = {
+ 	.name = "pmi8998_charger",
+ 	.type = POWER_SUPPLY_TYPE_USB,
+@@ -917,6 +1093,62 @@
+ 	return 0;
+ }
+ 
++static int smb_init_typec(struct smb_chip *chip)
++{
++	u8 cfg2_mask = VCONN_SOFTSTART_CFG_MASK | EN_TRY_SOURCE_MODE_BIT;
++	u8 cfg2_val = VCONN_SOFTSTART_CFG_MASK |
++		      (chip->try_source ? EN_TRY_SOURCE_MODE_BIT : 0);
++	int rc;
++
++	rc = regmap_write(chip->regmap, chip->base + TYPE_C_INTRPT_ENB,
++			  TYPEC_CCSTATE_CHANGE_INT_EN_BIT);
++	if (rc < 0)
++		return dev_err_probe(chip->dev, rc,
++				     "Couldn't configure Type-C interrupts\n");
++
++	rc = regmap_update_bits(chip->regmap, chip->base + TYPE_C_CFG_2,
++				cfg2_mask, cfg2_val);
++	if (rc < 0)
++		return dev_err_probe(chip->dev, rc,
++				     "Couldn't configure TYPE_C_CFG_2\n");
++
++	rc = regmap_update_bits(chip->regmap, chip->base + TYPE_C_CFG_3,
++				EN_TRYSINK_MODE_BIT |
++				TYPEC_NONCOMPLIANT_LEGACY_CABLE_INT_EN_B |
++				TYPEC_LEGACY_CABLE_INT_EN_BIT, 0);
++	if (rc < 0)
++		return dev_err_probe(chip->dev, rc,
++				     "Couldn't configure TYPE_C_CFG_3\n");
++
++	rc = regmap_update_bits(chip->regmap, chip->base + OTG_CURRENT_LIMIT_CFG,
++				OTG_CURRENT_LIMIT_MASK,
++				OTG_CURRENT_LIMIT_1500MA);
++	if (rc < 0)
++		return dev_err_probe(chip->dev, rc,
++				     "Couldn't configure OTG current limit\n");
++
++	return regmap_write(chip->regmap, chip->base + CMD_OTG, 0);
++}
++
++static void smb_put_role_sw(void *data)
++{
++	usb_role_switch_put(data);
++}
++
++static void smb_put_typec_sw(void *data)
++{
++	typec_switch_put(data);
++}
++
++static void smb_otg_cleanup(void *data)
++{
++	struct smb_chip *chip = data;
++
++	mutex_lock(&chip->typec_lock);
++	smb_set_otg(chip, false);
++	mutex_unlock(&chip->typec_lock);
++}
++
+ static void smb_restore_charge_enable(void *data)
+ {
+ 	struct smb_chip *chip = data;
+@@ -956,6 +1188,7 @@
+ 	struct power_supply_config supply_config = {};
+ 	struct power_supply_desc *desc;
+ 	struct smb_chip *chip;
++	struct fwnode_handle *connector;
+ 	unsigned int charge_enable;
+ 	unsigned int float_voltage_sel;
+ 	int float_voltage_uv;
+@@ -967,6 +1200,7 @@
+ 
+ 	chip->dev = &pdev->dev;
+ 	chip->name = pdev->name;
++	mutex_init(&chip->typec_lock);
+ 
+ 	chip->regmap = dev_get_regmap(pdev->dev.parent, NULL);
+ 	if (!chip->regmap)
+@@ -989,6 +1223,42 @@
+ 				     "Couldn't get usbin_i IIO channel\n");
+ 	}
+ 
++	connector = device_get_named_child_node(chip->dev, "connector");
++	if (connector) {
++		const char *try_role = NULL;
++
++		if (!fwnode_property_read_string(connector, "try-power-role",
++						 &try_role) &&
++		    !strcmp(try_role, "source"))
++			chip->try_source = true;
++
++		chip->role_sw = fwnode_usb_role_switch_get(connector);
++		if (IS_ERR(chip->role_sw)) {
++			rc = PTR_ERR(chip->role_sw);
++			fwnode_handle_put(connector);
++			return dev_err_probe(chip->dev, rc,
++					     "Couldn't get USB role switch\n");
++		}
++		rc = devm_add_action_or_reset(chip->dev, smb_put_role_sw,
++					      chip->role_sw);
++		if (rc) {
++			fwnode_handle_put(connector);
++			return rc;
++		}
++
++		chip->typec_sw = fwnode_typec_switch_get(connector);
++		fwnode_handle_put(connector);
++		if (IS_ERR(chip->typec_sw))
++			return dev_err_probe(chip->dev, PTR_ERR(chip->typec_sw),
++					     "Couldn't get Type-C orientation switch\n");
++		if (chip->typec_sw) {
++			rc = devm_add_action_or_reset(chip->dev, smb_put_typec_sw,
++						      chip->typec_sw);
++			if (rc)
++				return rc;
++		}
++	}
++
+ 	rc = regmap_read(chip->regmap, chip->base + CHARGING_ENABLE_CMD,
+ 			 &charge_enable);
+ 	if (rc < 0)
+@@ -1005,6 +1275,22 @@
+ 	if (rc < 0)
+ 		return rc;
+ 
++	if (chip->role_sw) {
++		rc = smb_init_typec(chip);
++		if (rc < 0)
++			return rc;
++
++		rc = devm_add_action_or_reset(chip->dev, smb_otg_cleanup, chip);
++		if (rc)
++			return rc;
++
++		rc = devm_delayed_work_autocancel(chip->dev, &chip->typec_work,
++						  smb_typec_work);
++		if (rc)
++			return dev_err_probe(chip->dev, rc,
++					     "Failed to init Type-C work\n");
++	}
++
+ 	supply_config.drv_data = chip;
+ 	supply_config.fwnode = dev_fwnode(&pdev->dev);
+ 
+@@ -1081,6 +1367,22 @@
+ 	if (rc < 0)
+ 		return rc;
+ 
++	if (chip->role_sw) {
++		irq = platform_get_irq_byname_optional(pdev, "type-c-change");
++		if (irq < 0 && irq != -ENXIO)
++			return dev_err_probe(chip->dev, irq,
++					     "Couldn't get type-c-change IRQ\n");
++		if (irq > 0) {
++			rc = devm_request_threaded_irq(chip->dev, irq, NULL,
++						       smb_handle_typec_change,
++						       IRQF_ONESHOT,
++						       "type-c-change", chip);
++			if (rc < 0)
++				return dev_err_probe(chip->dev, rc,
++						     "Couldn't request type-c-change IRQ\n");
++		}
++	}
++
+ 	devm_device_init_wakeup(chip->dev);
+ 
+ 	rc = devm_pm_set_wake_irq(chip->dev, chip->cable_irq);
+@@ -1093,10 +1395,25 @@
+ 
+ 	/* Initialise charger state */
+ 	schedule_delayed_work(&chip->status_change_work, 0);
++	if (chip->role_sw)
++		schedule_delayed_work(&chip->typec_work, 0);
+ 
+ 	return 0;
+ }
+ 
++static void smb_shutdown(struct platform_device *pdev)
++{
++	struct smb_chip *chip = platform_get_drvdata(pdev);
++
++	if (!chip || !chip->role_sw)
++		return;
++
++	cancel_delayed_work_sync(&chip->typec_work);
++	mutex_lock(&chip->typec_lock);
++	smb_set_otg(chip, false);
++	mutex_unlock(&chip->typec_lock);
++}
++
+ static const struct of_device_id smb_match_id_table[] = {
+ 	{ .compatible = "qcom,pmi8998-charger", .data = "pmi8998" },
+ 	{ .compatible = "qcom,pm660-charger", .data = "pm660" },
+@@ -1106,6 +1423,7 @@
+ 
+ static struct platform_driver qcom_spmi_smb = {
+ 	.probe = smb_probe,
++	.shutdown = smb_shutdown,
+ 	.driver = {
+ 		.name = "qcom-smbx-charger",
+ 		.of_match_table = smb_match_id_table,
