@@ -1,0 +1,2 @@
+ACTION=="add", SUBSYSTEM=="udc", KERNEL=="a600000.usb", RUN+="/usr/bin/systemctl restart --no-block adbd.service"
+ACTION=="remove", SUBSYSTEM=="udc", KERNEL=="a600000.usb", RUN+="/usr/bin/systemctl stop --no-block adbd.service"
