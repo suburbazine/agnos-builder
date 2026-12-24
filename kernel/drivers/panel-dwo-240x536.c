@@ -40,6 +40,7 @@ struct dwo_240x536 {
 	struct gpio_desc *reset_gpio;
 	struct dentry *debugfs_dir;
 	struct mutex lock;
+	u8 max_brightness_percent;
 	bool prepared;
 	bool display_off;
 };
@@ -208,12 +209,16 @@ static int dwo_240x536_bl_update_status(struct backlight_device *bl)
 {
 	struct dwo_240x536 *ctx = bl_get_data(bl);
 	u16 brightness = backlight_get_brightness(bl);
+	u16 max_brightness;
 	int ret = 0;
 
 	mutex_lock(&ctx->lock);
 
 	if (!ctx->prepared)
 		goto out_unlock;
+
+	max_brightness = (bl->props.max_brightness * ctx->max_brightness_percent) / 100;
+	brightness = min(brightness, max_brightness);
 
 	if (ctx->display_off && brightness > 0) {
 		ret = mipi_dsi_dcs_set_display_on(ctx->dsi);
@@ -242,6 +247,55 @@ static const struct backlight_ops dwo_240x536_bl_ops = {
 	.update_status = dwo_240x536_bl_update_status,
 };
 
+static ssize_t max_brightness_percent_show(struct device *dev,
+					   struct device_attribute *attr,
+					   char *buf)
+{
+	struct backlight_device *bl = to_backlight_device(dev);
+	struct dwo_240x536 *ctx = bl_get_data(bl);
+	u8 percent;
+
+	mutex_lock(&ctx->lock);
+	percent = ctx->max_brightness_percent;
+	mutex_unlock(&ctx->lock);
+
+	return sysfs_emit(buf, "%u\n", percent);
+}
+
+static ssize_t max_brightness_percent_store(struct device *dev,
+					    struct device_attribute *attr,
+					    const char *buf, size_t count)
+{
+	struct backlight_device *bl = to_backlight_device(dev);
+	struct dwo_240x536 *ctx = bl_get_data(bl);
+	u8 val;
+	int ret;
+
+	ret = kstrtou8(buf, 10, &val);
+	if (ret)
+		return ret;
+
+	if (val < 30 || val > 100)
+		return -EINVAL;
+
+	mutex_lock(&ctx->lock);
+	ctx->max_brightness_percent = val;
+	mutex_unlock(&ctx->lock);
+
+	backlight_update_status(bl);
+	return count;
+}
+static DEVICE_ATTR_RW(max_brightness_percent);
+
+static struct attribute *dwo_240x536_bl_attrs[] = {
+	&dev_attr_max_brightness_percent.attr,
+	NULL,
+};
+
+static const struct attribute_group dwo_240x536_bl_group = {
+	.attrs = dwo_240x536_bl_attrs,
+};
+
 static struct backlight_device *
 dwo_240x536_create_backlight(struct dwo_240x536 *ctx)
 {
@@ -252,9 +306,19 @@ dwo_240x536_create_backlight(struct dwo_240x536 *ctx)
 		.max_brightness = 255,
 		.power = BACKLIGHT_POWER_ON,
 	};
+	struct backlight_device *bl;
+	int ret;
 
-	return devm_backlight_device_register(dev, "panel0-backlight", dev, ctx,
-					      &dwo_240x536_bl_ops, &props);
+	bl = devm_backlight_device_register(dev, "panel0-backlight", dev, ctx,
+					    &dwo_240x536_bl_ops, &props);
+	if (IS_ERR(bl))
+		return bl;
+
+	ret = devm_device_add_group(&bl->dev, &dwo_240x536_bl_group);
+	if (ret)
+		return ERR_PTR(ret);
+
+	return bl;
 }
 
 static ssize_t dwo_240x536_mipi_cmd_read(struct file *file,
@@ -392,6 +456,7 @@ static int dwo_240x536_probe(struct mipi_dsi_device *dsi)
 		return PTR_ERR(ctx);
 
 	mutex_init(&ctx->lock);
+	ctx->max_brightness_percent = 100;
 
 	ctx->supplies[0].supply = "vddio";
 	ctx->supplies[1].supply = "vddcore";
