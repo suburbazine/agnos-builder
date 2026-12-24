@@ -404,3 +404,7 @@ CONFIG_SND_SOC_SPDIF=m
 # CONFIG_SND_SOC_SC7180 is not set
 # CONFIG_SND_SOC_SC7280 is not set
 # CONFIG_SND_SOC_X1E80100 is not set
+
+# Built-in hardware watchdog (available immediately for PID 1) and async UFS scan
+CONFIG_QCOM_WDT=y
+CONFIG_SCSI_SCAN_ASYNC=y
